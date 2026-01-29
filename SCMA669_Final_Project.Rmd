@@ -1,0 +1,455 @@
+---
+title: "SCMA669_Final_Project"
+authors: "Tyler Mcmillon, Sean Myrtetus & MIlan Chaudhari"
+Project: "Group 5 - Fresh Market - SPINS"
+---
+
+# Load the required libraries
+
+```{r}
+library(fpp3)
+library(GGally)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(tsibble)
+```
+
+# Import the Nightingale Spins dataset
+
+```{r}
+nightingale.df <- read.csv(file.choose())
+```
+
+# Import the promotions dataset for Nightingale
+
+```{r}
+promotions.df <- read.csv(file.choose())
+```
+
+# Preview the data structure
+
+```{r}
+names(nightingale.df)
+```
+# Filter Spins data for THE FRESH MARKET
+
+```{r}
+fresh_market <- nightingale.df %>%
+  filter(Retail.Account == "THE FRESH MARKET",
+         Brand == "NIGHTINGALE")
+```
+
+# Filter the Promotions Data for The Fresh Market
+
+```{r}
+promo_fresh_market <- promotions.df %>%
+  filter(Retailer == "The Fresh Market")
+```
+
+# Convert Fresh Market Date Column to Date Format
+
+```{r}
+fresh_market <- fresh_market %>%
+  mutate(Time.Period.End.Date = as.Date(Time.Period.End.Date, format = "%m/%d/%Y"))
+```
+
+# Check Date Range in the Spins Dataset
+
+```{r}
+range(fresh_market$Time.Period.End.Date)
+```
+
+# Count Number of Distinct Weeks
+
+```{r}
+fresh_market %>%
+  summarise(n_weeks = n_distinct(Time.Period.End.Date))
+```
+
+# Build Hierarchical tsibble for Fresh Market
+
+```{r}
+fresh_ts <- fresh_market %>%
+  mutate(week = yearweek(Time.Period.End.Date)) %>%
+  as_tsibble(
+    key   = c(Description, UPC),   
+    index = week
+  )
+```
+
+# Convert Promotion Dates to Date Format
+
+```{r}
+promo_fresh_market <- promo_fresh_market %>%
+  mutate(
+    Start.Date = as.Date(Start.Date, format = "%m/%d/%Y"),
+    End.Date   = as.Date(End.Date,   format = "%m/%d/%Y")
+  )
+```
+
+# Expand Promotion Ranges Into Daily Records
+
+```{r}
+promo_fresh_expanded <- promo_fresh_market %>%
+  rowwise() %>%
+  mutate(Date = list(seq(Start.Date, End.Date, by = "day"))) %>%
+  tidyr::unnest(Date) %>%
+  ungroup()
+```
+
+# Convert Expanded Promo Data to Weekly Level
+
+```{r}
+promo_fresh_expanded <- promo_fresh_expanded %>%
+  mutate(week = tsibble::yearweek(Date))
+```
+
+# Create Weekly Promotion Flags
+
+```{r}
+weekly_promos <- promo_fresh_expanded %>%
+  group_by(week) %>%
+  summarise(
+    promo_flag = 1,
+    promo_amount = max(Promo.Amount, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+# Merge Weekly Promotions Into the Fresh Market tsibble
+
+```{r}
+fresh_ts <- fresh_ts %>%
+  left_join(weekly_promos, by = "week") %>%
+  mutate(
+    promo_flag = ifelse(is.na(promo_flag), 0, promo_flag),
+    promo_amount = ifelse(is.na(promo_amount), 0, promo_amount)
+  )
+```
+
+# Validate tsibble Structure
+
+```{r}
+fresh_ts
+key_vars(fresh_ts)
+index_var(fresh_ts)
+```
+
+# Build hierarchical Nightingale series 
+
+```{r}
+night_hts <- fresh_ts %>%
+  aggregate_key(
+    Description,                         
+    units          = sum(Units, na.rm = TRUE),
+    dollars        = sum(Dollars, na.rm = TRUE),
+    units_promo    = sum(Units..Promo, na.rm = TRUE),
+    units_nonpromo = sum(Units..Non.Promo, na.rm = TRUE),
+    promo_flag     = as.integer(sum(Units..Promo, na.rm = TRUE) > 0)
+  )
+```
+
+# Aggregate Product-Level Data to Store-Level Weekly Series
+
+```{r}
+night_total_ts <- night_hts %>%
+  filter(is_aggregated(Description)) %>%   
+  select(week, units, promo_flag)
+```
+
+# Explore Trend and Seasonality
+
+```{r}
+night_total_ts %>%
+  autoplot(units) +
+  labs(
+    title = "Fresh Market – Weekly Units",
+    x     = "Week",
+    y     = "Units"
+  ) +
+  scale_x_yearweek(date_labels = "%Y W%V")
+
+night_total_ts %>%
+  gg_season(units) +
+  labs(
+    title = "Fresh Market – Weekly Units (Seasonal Plot)",
+    x     = "Week of Year",
+    y     = "Units"
+  )
+```
+
+# Fit Seasonal Regression (TSLM) with Promotion
+
+```{r}
+fit_tslm <- night_total_ts %>%
+  model(TSLM(units ~ trend() + promo_flag))
+```
+
+# Plot TSLM Fitted vs Actual
+
+```{r}
+autoplot(night_total_ts, units) +
+  autolayer(fitted(fit_tslm), colour = "blue") +
+  labs(
+    title = "TSLM Fit – Fresh Market Weekly Units",
+    x     = "Week",
+    y     = "Units"
+  ) +
+  scale_x_yearweek(date_labels = "%Y W%V")
+
+future_tslm_data <- new_data(night_total_ts, h = 6) %>%
+  mutate(promo_flag = 0)
+
+tslm_fc <- fit_tslm %>%
+  forecast(new_data = future_tslm_data)
+
+autoplot(night_total_ts, units) +
+  autolayer(fitted(fit_tslm), colour = "blue", series = "TSLM fitted") +
+  autolayer(tslm_fc,         colour = "blue",  series = "TSLM forecast") +
+  labs(
+    title = "TSLM Fit and 6-Week Forecast – Fresh Market Weekly Units",
+    x     = "Week",
+    y     = "Units"
+  ) +
+  scale_x_yearweek(date_labels = "%Y W%V") +
+  guides(colour = guide_legend(title = "Series"))
+```
+
+# Check for Seasonal Differencing Need
+
+```{r}
+night_total_ts %>%
+  features(units, unitroot_nsdiffs)
+```
+This tells us D=0
+
+```{r}
+night_total_ts %>% 
+  features(difference(units, 1), unitroot_ndiffs)
+```
+This tells us d=0
+
+# Fit Base ARIMA Model & Examine Residuals
+
+```{r}
+ARIMA0.fit <- night_total_ts %>%
+  model(ARIMA(units ~ pdq(0,0,0) + PDQ(0,0,0)))
+report(ARIMA0.fit)
+
+augment(ARIMA0.fit) %>% gg_tsdisplay(.resid, plot_type='partial')
+```
+Base model is not adequate, move to AR/MA parameters
+
+Even though our ndiffs() recommended d = 0, that is because our dataset is small and unitroot_ndiffs is conservative with short samples.
+
+But visually, the series clearly has a trend, so ARIMA should include differencing.
+
+That means we should test models like:
+
+ARIMA(1,1,0)
+
+ARIMA(0,1,1)
+
+ARIMA(1,1,1)
+
+These will handle the upward drift.
+
+# Manual ARIMA Models
+# AR(1)
+```{r}
+ARIMA1.fit <- night_total_ts %>%
+  model(ARIMA(units ~ pdq(1,1,0) + PDQ(0,0,0)))
+report(ARIMA1.fit) # AIC = 813.16            
+
+augment(ARIMA1.fit) %>% gg_tsdisplay(.resid, plot_type='partial')
+```
+
+# MA(1)
+```{r}
+ARIMA2.fit <- night_total_ts %>%
+  model(ARIMA(units ~ pdq(0,1,1) + PDQ(0,0,0)))
+report(ARIMA2.fit) # AIC = 811.69            
+
+augment(ARIMA2.fit) %>% gg_tsdisplay(.resid, plot_type='partial')
+```
+
+# ARMA(1,1)
+```{r}
+ARIMA3.fit <- night_total_ts %>%
+  model(ARIMA(units ~ 1 + pdq(1,1,1) + PDQ(0,0,0)))
+report(ARIMA3.fit) # AIC = 815.43            
+
+augment(ARIMA3.fit) %>% gg_tsdisplay(.resid, plot_type='partial')
+```
+ARIMA model 2 (ARIMA2.fit) gives out the lowest AIC of 795.55, the best fit and the cleanest residuals and hence is the best model out of the chosen 3.
+
+
+# Plot ARIMA Fitted vs Actual
+
+```{r}
+autoplot(night_total_ts, units) +
+  autolayer(fitted(ARIMA2.fit), colour = "blue") +
+  labs(title = "ARIMA Fit — Training Data",
+       x = "Week", y = "Units")
+
+arima_fc <- ARIMA2.fit %>% forecast(h = 6)
+
+autoplot(night_total_ts, units) +
+  autolayer(fitted(ARIMA2.fit), colour = "blue", series = "ARIMA fitted") +
+  autolayer(arima_fc,           colour = "blue",  series = "ARIMA forecast") +
+  labs(
+    title = "ARIMA(0,1,1) Fit and 6-Week Forecast – Fresh Market Weekly Units",
+    x     = "Week",
+    y     = "Units"
+  ) +
+  scale_x_yearweek(date_labels = "%Y W%V") +
+  guides(colour = guide_legend(title = "Series"))
+```
+ARIMA(0,1,1) captures:
+
+- short-term autocorrelation
+
+- smoothing of weekly noise
+
+- trend through differencing
+
+
+# ETS Models
+
+Since we clearly see an upward trend but don’t really have multiple years to support a strong seasonal pattern, let’s keep no seasonality and vary only the trend type while keeping the error term the same.
+
+```{r}
+ets1 <- night_total_ts %>% model(ETS(units ~ error("A") + trend("N") + season("N")))
+report(ets1) # AIC = 886.1853   
+
+ets2 <- night_total_ts %>% model(ETS(units ~ error("A") + trend("A") + season("N")))
+report(ets2) # AIC = 890.5044    
+
+ets3 <- night_total_ts %>% model(ETS(units ~ error("A") + trend("Ad") + season("N")))
+report(ets3) # AIC = 892.4008    
+```
+Among the three ETS variants, ETS(A,N,N) produced the lowest AIC and best residual fit, indicating that the data does not support a stable linear or damped trend within the ETS framework. Although the raw data shows an upward pattern, the ETS trend components were weak (β ≈ 0), meaning ETS treated the series effectively as a level model with noise. Therefore, ETS(A,N,N) was selected as the best ETS model.
+
+# Plot ETS Fitted vs Actual
+
+```{r}
+autoplot(night_total_ts, units) +
+  autolayer(fitted(ets1), colour = "blue") +
+  labs(title = "ETS Fit — Training Data",
+       x = "Week", y = "Units")
+
+ets_fc <- ets1 %>%
+  forecast(h = 6)
+
+autoplot(night_total_ts, units) +
+  autolayer(fitted(ets1), colour = "blue", series = "ETS fitted") +
+  autolayer(ets_fc,       colour = "blue",  series = "ETS forecast") +
+  labs(
+    title = "ETS(A,N,N) Fit and 6-Week Forecast – Fresh Market Weekly Units",
+    x     = "Week",
+    y     = "Units"
+  ) +
+  scale_x_yearweek(date_labels = "%Y W%V") +
+  guides(colour = guide_legend(title = "Series"))
+```
+
+# Add Ensemble Model (Simple Average of Key Models)
+
+```{r}
+all.models.fit <- night_total_ts %>%
+  model(
+    arima_manual = ARIMA(units ~ pdq(0,1,1) + PDQ(0,0,0)),
+    ets_manual   = ETS(units ~ error("A") + trend("N") + season("N")),
+    tslm_model   = TSLM(units ~ trend() + promo_flag)
+  ) %>%
+  mutate(
+    ensemble = (arima_manual + ets_manual + tslm_model) / 3
+  )
+```
+
+# Rolling-origin CV with initial window (e.g., first 20 weeks)
+
+```{r}
+cv_fc <- night_total_ts %>%
+  stretch_tsibble(.init = 20, .step = 1) %>%
+  model(
+    tslm_model   = TSLM(units ~ trend()),
+    arima_manual = ARIMA(units ~ 1 + pdq(0,1,1) + PDQ(0,0,0)),
+    ets_manual   = ETS(units ~ error("A") + trend("N") + season("N"))
+  ) %>%
+  mutate(
+    ensemble = (arima_manual + ets_manual + tslm_model) / 3
+  ) %>%
+  forecast(h = 6)
+```
+
+# Add horizon h and forecast error
+
+```{r}
+cv_fc_proc <- cv_fc %>%
+  dplyr::group_by(.id, .model) %>%
+  dplyr::arrange(week, .by_group = TRUE) %>%
+  dplyr::mutate(
+    h      = dplyr::row_number(),      
+    error  = units - .mean             
+  ) %>%
+  dplyr::ungroup()
+```
+
+# Evaluate Model Accuracy (Including Ensemble)
+
+```{r}
+cv_accuracy <- cv_fc_proc %>%
+  dplyr::group_by(.model, h) %>%
+  dplyr::summarise(
+    RMSE = sqrt(mean(error^2, na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(h, RMSE)
+
+cv_accuracy
+```
+
+# RMSE-by-horizon plot
+
+```{r}
+cv_accuracy %>%
+  ggplot(aes(x = h, y = RMSE, colour = .model)) +
+  geom_line(size = 1.1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Rolling-Origin Cross-Validation RMSE by Horizon",
+    x     = "Forecast Horizon (weeks ahead)",
+    y     = "RMSE"
+  ) +
+  theme_minimal()
+```
+
+# Final Model Forecast (Full Dataset)
+
+```{r}
+final_models <- night_total_ts %>%
+  model(
+    tslm_model      = TSLM(units ~ trend() + promo_flag),
+    arima_manual    = ARIMA(units ~ pdq(0,1,1) + PDQ(0,0,0)),
+    ets_manual      = ETS(units ~ error("A") + trend("N") + season("N"))
+  ) %>%
+  mutate(
+    ensemble = (arima_manual + ets_manual + tslm_model) / 3
+  )
+
+final_fc <- final_models %>%
+  select(ets_manual) %>%
+  forecast(h = 6)
+
+final_fc %>%
+  autoplot(night_total_ts) +
+  labs(
+    title = "Final 6-Week Operational Forecast – Fresh Market Weekly Units",
+    x     = "Week",
+    y     = "Units"
+  ) +
+  scale_x_yearweek(date_labels = "%Y W%V")
+```
+
